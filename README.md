@@ -8,7 +8,7 @@ and link the production implementations that already satisfy them.
 See [Prior usage of the term](#prior-usage-of-the-term) for the wider
 landscape.
 
-This is a working draft, version 0.1. Feedback, push-back, and
+This is a working draft, version 0.2. Feedback, push-back, and
 alternative phrasings are welcome via Issues.
 
 ## The underlying idea
@@ -52,50 +52,131 @@ it *is* a shell command.
 
 A single self-contained binary that:
 
-1. **Ships an embedded skill** — a short markdown file (~100–500 lines)
-   the agent loads once. The skill explains *when* and *why* to reach
-   for the tool. It deliberately lists no actions.
-2. **Exposes its surface through built-in schema introspection**, with
-   a 3-level drill-down (the exact subcommand names vary; the shape
-   doesn't):
+1. **Ships an embedded skill** — a markdown *hinge*, not a manual.
+   The skill tells the agent the CLI exists, when to reach for it,
+   and **which two doors to open** (`schema`, `--help`). It lists no
+   commands, no flags, no examples, no field formats. Adding a
+   feature does not grow the skill; only the doors behind it grow.
+   Production floor, measured: a YAML `description` (trigger, ≤ 1024
+   characters) plus a hinge of **≤ 50 lines**. Longer skills exist
+   (session bootstrap, update checks); they are optional, not the
+   minimum.
+2. **Exposes its surface through built-in schema introspection.**
+   Drill-down, not a dump. The exact arity varies with the command
+   tree (two levels, or three when a domain has a sub-family), the
+   shape does not:
    ```text
-   <bin> schema                 # catalog: every action with category + summary
-   <bin> schema <category>      # actions in that category
-   <bin> schema <category> <action>  # full spec: parameters, examples, errors
+   <bin> schema                         # catalog: categories + action_count
+   <bin> schema <category>              # actions in that category (name + summary)
+   <bin> schema <category> <action>     # leaf: params, examples, errors, effects
+   <bin> schema --search <query>        # optional: match across categories
    ```
-   The agent discovers actions on demand, only when it needs them.
+   The leaf is what the agent copies. It names parameters and types,
+   defaults, closed enums, runnable **examples that cover the
+   variation space**, a `destructive` flag when the world changes,
+   and `effects[]` — factual side-effects, never prescriptions
+   ("Persists a new row…", not "You should confirm before…").
 3. **Returns a uniform JSON envelope** for every action:
    ```json
    {"ok": true,  "result": { ... }}
    {"ok": true}
-   {"ok": false, "error": {"code": 0, "kind": "user_error", "message": "..."}}
+   {"ok": false, "error": {"code": 1, "kind": "user_error", "message": "..."}}
    ```
+   `error.message` is part of the agent's self-correction loop: it
+   names the **canonical** invocation, echoes the offending values,
+   and gives a concrete example the agent can imitate in **one**
+   pass. "Invalid argument" is not an error message; it is a wasted
+   turn.
 4. **Honours humans too**: meta commands (`version`, `skill show`, …)
    default to plain text; structured output is `--format json`
    opt-in. Action commands default to JSON, with `--format text`
    opt-in for piping.
 
+The binary also installs its skill into agent harnesses without
+the agent inventing a path:
+
+```text
+<bin> skill show
+<bin> skill install --for claude|cursor|cline|codex|gemini|windsurf|copilot|pi
+```
+
+`--for` is forgiving on input (aliases such as `claude-code` are
+absorbed) and canonical on output (help and schema show only the
+short names).
+
+## Three documentation layers
+
+The skill is paid for in **every** agent turn that loads it. The
+schema is paid for only when the agent drills. `--help` is paid for
+only when the agent peeks. Confusing the three dilutes the context
+budget.
+
+| Layer | Lives in | Purpose | Grows when |
+|---|---|---|---|
+| **Skill** | embedded markdown + YAML `description` | Trigger and hinge. Points at the two doors. Forbids hallucinated flags. | Almost never (invariants only) |
+| **Schema** | `<bin> schema …` JSON | Drill-down reference. The leaf is the copy-source. | Every command change |
+| **Help** | `<bin> … --help` | Inline syntax reminder. Per-flag formats and units; per-command `discussion` for non-obvious semantics. | Every flag-behaviour change |
+
+Root `--help` carries one deliberate exception: a short **MESSAGE
+FOR LLM / AI AGENTS** that redirects to `schema`. Empirically,
+agents told "you may use this CLI" reach for `--help` first and try
+to learn the whole tree from it. The root discussion points at the
+richer, cheaper door. It does not describe the tree. It is not
+copied onto every subcommand.
+
+## Flags, prose, errors
+
+These rules are empirical. They come from LLM-eval on a large
+surface ([macos-cli](https://github.com/aclemen1/macos-cli)); they
+apply to any AI-native CLI, not to that domain.
+
+**Bool flags name the effect of passing them, never the state of
+the entity.** Adjectives alone (`--completed`, `--verbose`) leave
+the model to infer a verb, and different models infer different
+verbs. Prefer a closed enum when two or more states are mutually
+exclusive and the default is not obvious (`--status open|deferred|all`).
+When a single bool is the right shape, one canonical prefix family,
+no synonyms: `--with-X` / `--without-X` (scope), `--X` / `--clear-X`
+(set / unset on update), `--enable-X` / `--disable-X` (config).
+
+**Agent-facing prose is positive and short.** Show the canonical
+shape with a concrete example (`items get abc-789`). Naming the
+antipattern ("never `--id`") makes 14B-class models emit it *more
+often*, not less. `effects[]` and `discussion` state what happens
+to the world, in the vocabulary of the user's app, not the
+framework's types. Five to ten lines plus a small table beat a wall
+of text.
+
+**Forgiving on input, canonical on output.** If trained agents
+consistently emit a variant with a clean interpretation (the
+`kubectl` family reaching for `--id` instead of a positional),
+absorb it as a *hidden* alias. Help, schema, and examples teach
+only the canonical form. Errors auto-correct in one pass: canonical
+shape, echoed values, concrete example.
+
 ## How an agent uses it
 
 ```text
-1. Agent loads the skill (one markdown, declarative, ~200 lines).
-   → It now understands when this CLI is the right tool.
+1. Agent loads the skill (hinge + description).
+   → It now knows when this CLI is the right tool, and that
+     `schema` / `--help` are the only doors.
 
 2. The user asks: "open foo.R at line 42"
 
 3. Agent has never used `editor open`, so it discovers:
    $ <bin> schema editor open
-   → Returns the full ActionSpec: parameters, examples, errors.
+   → Leaf ActionSpec: params, examples, effects, destructive.
 
-4. Agent runs:
+4. Agent copies the closest example and runs:
    $ <bin> editor open foo.R --line 42
    → {"ok": true, "result": {"id": "1A2B3C4D"}}
 
-5. Agent parses the envelope and reports back to the user.
+5. On a user_error, the message is enough to fix the invocation
+   without a second schema round-trip.
 ```
 
-The static cost of the integration is the skill markdown — bounded
-and predictable, regardless of how many actions the CLI exposes.
+The static cost of the integration is the skill hinge — bounded and
+stable, regardless of how many actions the CLI exposes.
 
 ## Core principles
 
@@ -104,17 +185,24 @@ and predictable, regardless of how many actions the CLI exposes.
 - **Uniform structured output.** Every action returns `{ok, result | error}`
   (or an equivalent envelope). Agents learn the contract once, never
   per-tool.
-- **Schema-as-discovery.** Three drill-down levels: catalog → category →
-  full action spec. The agent never sees the full surface up-front.
+- **Schema-as-discovery.** Drill-down: catalog → category → leaf.
+  The agent never sees the full surface up-front. The leaf is the
+  copy-source (params, examples, effects, destructive).
+- **Three layers, three price tags.** Skill (every turn) is a hinge.
+  Schema (on drill) is the reference. Help (on peek) is syntax.
 - **Lockstep CLI ↔ skill version.** A single version constant drives both;
   the skill ships *inside* the binary. The agent can't load a skill that
   doesn't match the binary it's calling.
 - **Audience-aware defaults.** Action commands default to structured
   output (agent-first); meta commands default to text (human-first).
   Either side opts in.
-- **Discoverable contract.** Each schema entry traces back to its
-  upstream API method (function, RPC, postback). The contract is
-  inspectable without reading source.
+- **Discoverable contract.** Each schema leaf traces what it does to
+  the world (`effects[]`) and, when there is an upstream API, the
+  method+path. The contract is inspectable without reading source.
+- **Canonical on output, forgiving on input.** Teach one shape.
+  Absorb the aliases agents already emit. Errors fix in one pass.
+- **Positive form.** Agent-facing prose shows what works. It does
+  not name the antipattern.
 
 ## Where MCP fits
 
@@ -132,13 +220,32 @@ finds the same shape on a broader sample.
 
 Both can coexist in the same binary. The Google Workspace CLI ships
 both modes: a native CLI for shell use, and `gws mcp` exposes the
-same surface via MCP for agents that prefer that contract. The
-AI-native CLI is the *minimum* shape. MCP is one of several extensions.
+same surface via MCP for agents that prefer that contract.
+[macos-cli](https://github.com/aclemen1/macos-cli) does the same with
+`macos mcp serve` (bootstrap core always loaded; the rest via
+`tools_search`). The AI-native CLI is the *minimum* shape. MCP is
+one of several extensions.
 
 ## Reference implementations
 
 Tools that adopt some or all of this pattern:
 
+- **[`aclemen1/macos-cli`](https://github.com/aclemen1/macos-cli)** —
+  native macOS apps (Reminders, Calendar, Contacts, Notes, …). The
+  three-layer doctrine, flag grammar, positive-form prose, hidden
+  `--id` aliases, auto-correcting errors, `skill install --for`, and
+  `schema` leaves with `effects[]` / `destructive` were measured here
+  against LLM-eval. Deepest production statement of this spec.
+- **[`aclemen1/rstudio-cli`](https://github.com/aclemen1/rstudio-cli)**
+  — Rust CLI driving an RStudio Server/Desktop IDE. Embedded skill
+  (`rstudio skill install`), 3-level schema (`rstudio schema [<cat>]
+  [<action>]`, plus `--search`), uniform JSON envelope, audience-aware
+  text defaults for meta commands, MCP server with a second
+  vocabulary-specific skill.
+- **[`aclemen1/hiverhq-cli`](https://github.com/aclemen1/hiverhq-cli)**
+  — Hiver HQ shared-inbox REST API. Same envelope and 3-level
+  `schema`; `ActionSpec` as the single source of truth for CLI and
+  MCP; lockstep embedded skill.
 - **[`googleworkspace/cli`](https://github.com/googleworkspace/cli)
   (a.k.a. `gws`)** — Google Workspace CLI for
   Drive/Gmail/Calendar/Docs/Sheets/etc. Structured JSON output, 100+
@@ -150,11 +257,6 @@ Tools that adopt some or all of this pattern:
   who prefer structured data"*. Implements the exact drill-down:
   `linearis usage` (~200 tokens overview) → `linearis <domain> usage`
   (~300–500 tokens). JSON-only output.
-- **[`aclemen1/rstudio-cli`](https://github.com/aclemen1/rstudio-cli)**
-  — Rust CLI driving an RStudio Server/Desktop IDE. ~76 actions
-  across 11 categories, embedded skill (`rstudio skill install`),
-  3-level schema (`rstudio schema [<cat>] [<action>]`), uniform JSON
-  envelope, audience-aware text defaults for meta commands.
 
 ## Prior usage of the term
 
@@ -192,9 +294,9 @@ places. A non-exhaustive sample:
 
 What this document tries to add to the conversation is **a crisp,
 implementation-anchored spec** — three concrete mechanisms (embedded
-skill, schema drill-down, JSON envelope), six invariants, and a list
-of production CLIs that already satisfy them — rather than the
-looser "agents like CLIs" thesis those earlier writings develop.
+skill, schema drill-down, JSON envelope), a handful of invariants,
+and a list of production CLIs that already satisfy them — rather than
+the looser "agents like CLIs" thesis those earlier writings develop.
 
 ## Related reading
 
@@ -213,11 +315,16 @@ looser "agents like CLIs" thesis those earlier writings develop.
   "skill" half of the pattern is now industry vocabulary; this
   document is mostly about how a CLI should *expose* itself given
   that vocabulary.
+- macos-cli
+  [documentation layering, naming, prose & input doctrine](https://github.com/aclemen1/macos-cli/blob/main/docs/doctrine/documentation-and-naming.md)
+  — the measured source of the 0.2 invariants (flag grammar, positive
+  form, hidden aliases, one-pass errors, three layers).
 
 ## Status
 
-Draft 0.1. The pattern is shaped by the implementation experience of
-the reference CLIs cited above; the abstraction may shift as more
+Draft 0.2. 0.1 named the three mechanisms. 0.2 adds the documentation
+layers, the flag/prose/error grammar, and `skill install --for`,
+shaped by macos-cli LLM-eval. The abstraction may still shift as more
 tools adopt it.
 
 ## License
